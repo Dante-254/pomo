@@ -25,6 +25,7 @@ FOCUS_LOG = BASE / "focus_log.csv"
 IMPORT_MARKER = BASE / ".history_imported"
 FOCUS_LOG_HEADER = ["date", "start", "end", "task", "focused_seconds", "outcome"]
 SOUND = "/usr/share/sounds/freedesktop/stereo/complete.oga"
+LONG_BREAK_EVERY = 3  # completed focus rounds before a long break
 
 BASE.mkdir(parents=True, exist_ok=True)
 
@@ -415,11 +416,14 @@ def run_session(data):
                 data["completed"] += 1
                 notify("Focus completed!", f"Round {data['round']} finished.")
 
-                if data["round"] >= data["rounds"]:
+                long_due = data["completed"] % LONG_BREAK_EVERY == 0
+
+                # The last round ends the session, unless a long break is due.
+                if data["round"] >= data["rounds"] and not long_due:
                     data["round"] += 1
                     break
 
-                if data["completed"] % 4 == 0:
+                if long_due:
                     data["phase"] = "long break"
                     data["remaining"] = data["long"] * 60
                 else:
@@ -427,7 +431,8 @@ def run_session(data):
                     data["remaining"] = data["short"] * 60
 
             else:
-                notify("Break finished!", "Time to get back to work.")
+                if data["round"] < data["rounds"]:
+                    notify("Break finished!", "Time to get back to work.")
                 data["round"] += 1
                 data["phase"] = "focus"
                 data["remaining"] = data["work"] * 60

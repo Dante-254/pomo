@@ -32,7 +32,7 @@ pomo
 Pomo asks `What are you working on?`—type a task name, press Enter, and your timer starts with the defaults:
 
 - **4 focus rounds** of **40 minutes**
-- **10-minute** short breaks (and a **30-minute** long break after every 4 completed rounds if more rounds remain)
+- **10-minute** short breaks (and a **30-minute** long break after every 3 completed rounds, including when the third is your last)
 
 Want a quicker start?
 
