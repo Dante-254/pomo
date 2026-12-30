@@ -3,9 +3,13 @@
 import argparse
 import curses
 import csv
+import fcntl
 import json
 import math
+import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -17,9 +21,24 @@ BASE = Path.home() / ".local/state/pomo"
 STATE = BASE / "session.json"
 QUEUE = BASE / "queue.txt"
 HISTORY = BASE / "history.csv"
+FOCUS_LOG = BASE / "focus_log.csv"
+IMPORT_MARKER = BASE / ".history_imported"
+FOCUS_LOG_HEADER = ["date", "start", "end", "task", "focused_seconds", "outcome"]
 SOUND = "/usr/share/sounds/freedesktop/stereo/complete.oga"
 
 BASE.mkdir(parents=True, exist_ok=True)
+
+
+def safe_print(text=""):
+    try:
+        print(text, flush=True)
+    except (BrokenPipeError, OSError, ValueError):
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except (OSError, ValueError):
+            pass
 
 
 def notify(title, message):
@@ -51,7 +70,7 @@ def notify(title, message):
 
     if not notified or not played:
         bell = "\a" if not played else ""
-        print(f"{bell}{title} {message}", flush=True)
+        safe_print(f"{bell}{title} {message}")
 
 
 def load_queue():
@@ -66,142 +85,321 @@ def save_state(data):
     temp.replace(STATE)
 
 
-def dashboard(stdscr, data):
-    curses.curs_set(0)
-    stdscr.nodelay(True)
-    stdscr.keypad(True)
+def append_focus_rows(rows):
+    with FOCUS_LOG.open("a", newline="") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            f.seek(0, os.SEEK_END)
+            write_header = f.tell() == 0
+            writer = csv.writer(f)
+            if write_header:
+                writer.writerow(FOCUS_LOG_HEADER)
+            writer.writerows(rows)
+            f.flush()
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
+
+def log_focus(task, start_dt, end_dt, focused_seconds, outcome):
+    append_focus_rows([[
+        end_dt.date().isoformat(),
+        start_dt.isoformat(timespec="seconds"),
+        end_dt.isoformat(timespec="seconds"),
+        task,
+        max(0, int(focused_seconds)),
+        outcome,
+    ]])
+
+
+def import_history_once():
+    BASE.mkdir(parents=True, exist_ok=True)
+    with IMPORT_MARKER.open("a+") as marker:
+        fcntl.flock(marker.fileno(), fcntl.LOCK_EX)
+        try:
+            marker.seek(0)
+            if marker.read().strip():
+                return
+
+            rows = []
+            if HISTORY.exists():
+                with HISTORY.open(newline="") as f:
+                    for row in csv.DictReader(f):
+                        try:
+                            record_date = date.fromisoformat(row["date"])
+                            task = row["task"]
+                            rounds = int(row["rounds"])
+                            minutes = int(row["focus_minutes"])
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if rounds < 1 or minutes < 0 or not task:
+                            continue
+                        total_seconds = minutes * 60
+                        base_s, rem_s = divmod(total_seconds, rounds)
+                        for i in range(rounds):
+                            secs = base_s + (1 if i < rem_s else 0)
+                            rows.append([
+                                record_date.isoformat(),
+                                "",
+                                "",
+                                task,
+                                secs,
+                                "completed",
+                            ])
+
+            if rows:
+                append_focus_rows(rows)
+
+            marker.seek(0)
+            marker.truncate()
+            marker.write("imported\n")
+            marker.flush()
+        finally:
+            fcntl.flock(marker.fileno(), fcntl.LOCK_UN)
+
+
+class _TermSignal(Exception):
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _signal_handler(signum, frame):
+    raise _TermSignal(signum)
+
+
+def dashboard(stdscr, data):
     paused = False
-    remaining = data["remaining"]
-    deadline = time.monotonic() + remaining
+    phase = data["phase"]
+    task = data["task"]
+    segment_budget = max(1, int(data["remaining"]))
+    remaining_exact = float(segment_budget)
+    active_elapsed = 0.0
+    last_tick = time.monotonic()
+    wall_start = datetime.now()
+    focus_logged = False
+    saved_once = False
     message = "Stay focused. One task at a time."
 
-    while True:
-        h, w = stdscr.getmaxyx()
-        stdscr.erase()
+    def ignore_signals():
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            try:
+                signal.signal(sig, signal.SIG_IGN)
+            except (ValueError, OSError):
+                pass
 
-        def put(y, x, text, attr=0):
-            if 0 <= y < h - 1 and 0 <= x < w:
+    def log_segment(outcome, seconds):
+        nonlocal focus_logged
+        if phase != "focus" or focus_logged:
+            return
+        focus_logged = True
+        seconds = min(segment_budget, max(0, int(seconds)))
+        log_focus(task, wall_start, datetime.now(), seconds, outcome)
+
+    def save_early():
+        nonlocal saved_once
+        if saved_once:
+            return
+        saved_once = True
+        ignore_signals()
+        if phase == "focus":
+            logged = min(segment_budget - 1, max(0, int(round(active_elapsed))))
+            data["remaining"] = segment_budget - logged
+            save_state(data)
+            log_segment("stopped", logged)
+        else:
+            data["remaining"] = max(1, math.ceil(remaining_exact))
+            save_state(data)
+
+    def read_key():
+        try:
+            key = stdscr.getch()
+        except curses.error:
+            raise _TermSignal(signal.SIGHUP)
+        if key == -1:
+            try:
+                ready, _, _ = select.select([sys.stdin.fileno()], [], [], 0)
+                if ready:
+                    data_bytes = os.read(sys.stdin.fileno(), 1)
+                    if data_bytes:
+                        curses.ungetch(data_bytes[0])
+                    else:
+                        raise _TermSignal(signal.SIGHUP)
+            except OSError:
+                raise _TermSignal(signal.SIGHUP)
+            except curses.error:
+                pass
+        return key
+
+    signals = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+    old_handlers = {}
+    for sig in signals:
+        try:
+            old_handlers[sig] = signal.signal(sig, _signal_handler)
+        except (ValueError, OSError):
+            pass
+
+    try:
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        stdscr.nodelay(True)
+        stdscr.keypad(True)
+        stdscr.timeout(200)
+
+        while True:
+            now = time.monotonic()
+            dt = max(0.0, now - last_tick)
+            last_tick = now
+            if not paused:
+                active_elapsed += dt
+                remaining_exact = max(0.0, remaining_exact - dt)
+            remaining = max(0, math.ceil(remaining_exact))
+
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()
+
+            def put(y, x, text, attr=0):
+                if 0 <= y < h - 1 and 0 <= x < w:
+                    try:
+                        stdscr.addnstr(y, x, str(text), max(0, w - x - 1), attr)
+                    except curses.error:
+                        pass
+
+            def center(y, text, attr=0):
+                put(y, max(0, (w - len(text)) // 2), text, attr)
+
+            def panel(y, x, height, width):
                 try:
-                    stdscr.addnstr(y, x, str(text), max(0, w - x - 1), attr)
+                    win = curses.newwin(height, width, y, x)
+                    win.box()
+                    win.refresh()
                 except curses.error:
                     pass
 
-        def center(y, text, attr=0):
-            put(y, max(0, (w - len(text)) // 2), text, attr)
+            # Keep the dashboard usable in smaller terminals.
+            if h < 20 or w < 55:
+                center(1, "POMO 2.0")
+                center(3, "Please resize your terminal.")
+                center(5, "Recommended: at least 80 x 24.")
+                center(7, "Press Q to save and quit.")
+                stdscr.refresh()
+                if remaining <= 0:
+                    ignore_signals()
+                    if phase == "focus":
+                        log_segment("completed", segment_budget)
+                    data["remaining"] = 0
+                    return "finished"
+                key = read_key()
+                if key in (ord("q"), ord("Q"), 27):
+                    save_early()
+                    return "saved"
+                if key in (ord("p"), ord("P")):
+                    paused = not paused
+                continue
 
-        def panel(y, x, height, width):
-            try:
-                win = curses.newwin(height, width, y, x)
-                win.box()
-                win.refresh()
-            except curses.error:
-                pass
+            round_no = data["round"]
+            rounds = data["rounds"]
 
-        stdscr.timeout(200)
+            total = data["work"] * 60 if phase == "focus" else (
+                data["long"] * 60 if phase == "long break"
+                else data["short"] * 60
+            )
+            progress = min(1, max(0, 1 - remaining / max(1, total)))
 
-        # Keep the dashboard usable in smaller terminals.
-        if h < 20 or w < 55:
-            center(1, "POMO 2.0")
-            center(3, "Please resize your terminal.")
-            center(5, "Recommended: at least 80 x 24.")
-            center(7, "Press Q to save and quit.")
+            panel(1, 2, h - 3, w - 4)
+
+            center(3, "P O M O   2 . 0", curses.A_BOLD)
+            center(4, "FOCUS MANAGEMENT SYSTEM", curses.A_DIM)
+
+            status = "PAUSED" if paused else phase.upper()
+            center(6, f"[ {status} ]", curses.A_REVERSE if paused else curses.A_BOLD)
+
+            center(8, "CURRENT TASK", curses.A_DIM)
+            center(9, task[:w - 12], curses.A_BOLD)
+
+            center(11, f"{remaining // 60:02d}:{remaining % 60:02d}",
+                   curses.A_BOLD)
+
+            center(12, f"ROUND {round_no} OF {rounds}")
+
+            # Progress bar
+            bar_width = min(w - 20, 60)
+            filled = int(bar_width * progress)
+            bar = "[" + "#" * filled + "-" * (bar_width - filled) + "]"
+            center(14, bar, curses.A_BOLD)
+            center(15, f"{int(progress * 100)}%")
+
+            center(17, f"Completed focus rounds: {data['completed']}")
+            center(18, f"Planned focus time: {rounds * data['work']} minutes")
+            center(19, message[:w - 12], curses.A_DIM)
+
+            center(h - 5, "P  PAUSE / RESUME     S  SKIP     Q  SAVE & QUIT",
+                   curses.A_BOLD)
+            center(h - 4, "ESC also saves and quits", curses.A_DIM)
+
             stdscr.refresh()
-            key = stdscr.getch()
-            if key in (ord("q"), ord("Q")):
-                data["remaining"] = max(1, remaining)
-                save_state(data)
+
+            if remaining <= 0:
+                ignore_signals()
+                if phase == "focus":
+                    log_segment("completed", segment_budget)
+                data["remaining"] = 0
+                return "finished"
+
+            key = read_key()
+
+            if key in (ord("p"), ord("P")):
+                if paused:
+                    paused = False
+                    message = "Back to work!"
+                else:
+                    paused = True
+                    message = "Timer paused."
+                continue
+
+            if key in (ord("s"), ord("S")):
+                ignore_signals()
+                log_segment("skipped", int(round(active_elapsed)))
+                return "skipped"
+
+            if key in (ord("q"), ord("Q"), 27):
+                save_early()
                 return "saved"
-            continue
 
-        round_no = data["round"]
-        rounds = data["rounds"]
-        phase = data["phase"]
-        task = data["task"]
-
-        if not paused:
-            remaining = max(0, math.ceil(deadline - time.monotonic()))
-
-        elapsed = data["work"] * 60 - remaining if phase == "focus" else 0
-        total = data["work"] * 60 if phase == "focus" else (
-            data["long"] * 60 if phase == "long break"
-            else data["short"] * 60
-        )
-        progress = min(1, max(0, 1 - remaining / max(1, total)))
-
-        panel(1, 2, h - 3, w - 4)
-
-        center(3, "P O M O   2 . 0", curses.A_BOLD)
-        center(4, "FOCUS MANAGEMENT SYSTEM", curses.A_DIM)
-
-        status = "PAUSED" if paused else phase.upper()
-        center(6, f"[ {status} ]", curses.A_REVERSE if paused else curses.A_BOLD)
-
-        center(8, "CURRENT TASK", curses.A_DIM)
-        center(9, task[:w - 12], curses.A_BOLD)
-
-        center(11, f"{remaining // 60:02d}:{remaining % 60:02d}",
-               curses.A_BOLD)
-
-        center(12, f"ROUND {round_no} OF {rounds}")
-
-        # Progress bar
-        bar_width = min(w - 20, 60)
-        filled = int(bar_width * progress)
-        bar = "[" + "#" * filled + "-" * (bar_width - filled) + "]"
-        center(14, bar, curses.A_BOLD)
-        center(15, f"{int(progress * 100)}%")
-
-        center(17, f"Completed focus rounds: {data['completed']}")
-        center(18, f"Planned focus time: {rounds * data['work']} minutes")
-        center(19, message[:w - 12], curses.A_DIM)
-
-        center(h - 5, "P  PAUSE / RESUME     S  SKIP     Q  SAVE & QUIT",
-               curses.A_BOLD)
-        center(h - 4, "ESC also saves and quits", curses.A_DIM)
-
-        stdscr.refresh()
-
-        if remaining <= 0:
-            return "finished"
-
-        key = stdscr.getch()
-
-        if key in (ord("p"), ord("P")):
-            if paused:
-                paused = False
-                deadline = time.monotonic() + remaining
-                message = "Back to work!"
-            else:
-                paused = True
-                message = "Timer paused."
-            continue
-
-        if key in (ord("s"), ord("S")):
-            return "skipped"
-
-        if key in (ord("q"), ord("Q"), 27):
-            data["remaining"] = remaining
-            save_state(data)
-            return "saved"
+    except (KeyboardInterrupt, _TermSignal, curses.error):
+        save_early()
+        return "saved"
+    finally:
+        for sig, handler in old_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
 
 
 def run_session(data):
     while data["round"] <= data["rounds"]:
 
         while True:
-            result = curses.wrapper(dashboard, data)
+            try:
+                result = curses.wrapper(dashboard, data)
+            except (curses.error, OSError):
+                # curses teardown can fail if the terminal was closed.
+                result = "saved"
+            except KeyboardInterrupt:
+                result = "saved"
 
             if result == "saved":
-                print("\nSession saved. Resume using: pomo resume")
+                safe_print("\nSession saved. Resume using: pomo resume")
                 return
 
             if result == "skipped":
                 if data["phase"] == "focus":
-                    print("\nFocus phase skipped.")
+                    safe_print("\nFocus phase skipped. Focus time logged.")
                     data["round"] += 1
                 else:
-                    print("\nBreak skipped.")
+                    safe_print("\nBreak skipped.")
                     data["round"] += 1
 
                 if data["round"] > data["rounds"]:
@@ -240,24 +438,13 @@ def run_session(data):
         if data["round"] > data["rounds"]:
             break
 
-    # Record completed session
+    # Finish or clear the saved session. Each focus period was already
+    # written to focus_log.csv as it happened; history.csv is never modified.
     if data["completed"] == 0:
         STATE.unlink(missing_ok=True)
-        print("\nNo focus rounds completed. Task kept in queue.")
+        safe_print("\nNo focus rounds completed. Task kept in queue.")
         return
     minutes = data["completed"] * data["work"]
-
-    new_file = not HISTORY.exists()
-    with HISTORY.open("a", newline="") as f:
-        writer = csv.writer(f)
-        if new_file:
-            writer.writerow(["date", "task", "rounds", "focus_minutes"])
-        writer.writerow([
-            date.today().isoformat(),
-            data["task"],
-            data["completed"],
-            minutes
-        ])
 
     tasks = load_queue()
     if tasks and tasks[0] == data["task"]:
@@ -265,8 +452,8 @@ def run_session(data):
 
     STATE.unlink(missing_ok=True)
     notify("Pomodoro complete!", f"{data['completed']} rounds. {minutes} focused minutes.")
-    print(f"\nCompleted: {data['task']}")
-    print(f"Focus time: {minutes} minutes")
+    safe_print(f"\nCompleted: {data['task']}")
+    safe_print(f"Focus time: {minutes} minutes")
 
 
 def add_task(args):
@@ -286,66 +473,95 @@ def show_queue(args):
 
 
 
+def format_duration(seconds):
+    seconds = max(0, int(seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes or hours:
+        parts.append(f"{minutes}m")
+    parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
 def show_stats(args):
-    if not HISTORY.exists():
-        print("No productivity history yet.")
-        return
+    try:
+        import_history_once()
+    except OSError:
+        pass
 
     records = []
-
-    with HISTORY.open(newline="") as f:
-        for row in csv.DictReader(f):
-            try:
-                record_date = date.fromisoformat(row["date"])
-                task = row["task"]
-                rounds = int(row["rounds"])
-                minutes = int(row["focus_minutes"])
-
-                records.append({
-                    "date": record_date,
-                    "task": task,
-                    "rounds": rounds,
-                    "minutes": minutes
-                })
-            except (ValueError, KeyError):
-                continue
+    if FOCUS_LOG.exists():
+        with FOCUS_LOG.open(newline="") as f:
+            for row in csv.DictReader(f):
+                try:
+                    outcome = (row.get("outcome") or "").strip().lower()
+                    if outcome not in ("completed", "skipped", "stopped"):
+                        continue
+                    seconds = int(row["focused_seconds"])
+                    if seconds < 0:
+                        continue
+                    records.append({
+                        "date": date.fromisoformat(row["date"]),
+                        "task": row.get("task") or "",
+                        "seconds": seconds,
+                        "outcome": outcome,
+                        "start": (row.get("start") or "").strip(),
+                        "end": (row.get("end") or "").strip(),
+                    })
+                except (ValueError, KeyError, TypeError):
+                    continue
 
     if not records:
-        print("No valid productivity records found.")
+        print("No focus data recorded yet. Start a session with: pomo")
         return
 
     today = date.today()
     week_start = today - timedelta(days=today.weekday())
     month_start = today.replace(day=1)
 
-    total_minutes = sum(r["minutes"] for r in records)
-    total_rounds = sum(r["rounds"] for r in records)
-    total_sessions = len(records)
+    def window_rows(start_day):
+        return [r for r in records if start_day <= r["date"] <= today]
 
-    today_records = [r for r in records if r["date"] == today]
-    week_records = [r for r in records if week_start <= r["date"] <= today]
-    month_records = [r for r in records if month_start <= r["date"] <= today]
+    def print_window(title, rows):
+        total_s = sum(r["seconds"] for r in rows)
+        completed = sum(1 for r in rows if r["outcome"] == "completed")
+        skipped = sum(1 for r in rows if r["outcome"] == "skipped")
+        stopped = sum(1 for r in rows if r["outcome"] == "stopped")
+        print(f"\n{title}")
+        print("-" * 52)
+        print(f"Actual focus time:    {format_duration(total_s)} ({total_s} seconds)")
+        print(f"Completed rounds:     {completed}")
+        print(f"Skipped periods:      {skipped}")
+        print(f"Stopped periods:      {stopped}")
 
-    today_minutes = sum(r["minutes"] for r in today_records)
-    week_minutes = sum(r["minutes"] for r in week_records)
-    month_minutes = sum(r["minutes"] for r in month_records)
-
-    today_rounds = sum(r["rounds"] for r in today_records)
-    week_rounds = sum(r["rounds"] for r in week_records)
-    month_rounds = sum(r["rounds"] for r in month_records)
+    total_seconds = sum(r["seconds"] for r in records)
+    total_completed = sum(1 for r in records if r["outcome"] == "completed")
+    total_skipped = sum(1 for r in records if r["outcome"] == "skipped")
+    total_stopped = sum(1 for r in records if r["outcome"] == "stopped")
+    completed_seconds = sum(
+        r["seconds"] for r in records if r["outcome"] == "completed"
+    )
+    skipped_seconds = sum(
+        r["seconds"] for r in records if r["outcome"] == "skipped"
+    )
+    stopped_seconds = sum(
+        r["seconds"] for r in records if r["outcome"] == "stopped"
+    )
 
     daily_totals = defaultdict(int)
     task_totals = defaultdict(int)
-    task_rounds = defaultdict(int)
-
     for r in records:
-        daily_totals[r["date"]] += r["minutes"]
-        task_totals[r["task"]] += r["minutes"]
-        task_rounds[r["task"]] += r["rounds"]
+        daily_totals[r["date"]] += r["seconds"]
+        task_totals[r["task"]] += r["seconds"]
 
-    active_days = sorted(daily_totals.keys(), reverse=True)
+    active_days = sorted(
+        (d for d, secs in daily_totals.items() if secs > 0), reverse=True
+    )
 
-    # Current streak
+    # Current streak (counts days with at least 1 second of actual focus)
     current_streak = 0
     if active_days and (active_days[0] == today or
                         active_days[0] == today - timedelta(days=1)):
@@ -361,93 +577,74 @@ def show_stats(args):
     longest_streak = 0
     streak = 0
     previous = None
-
     for day in sorted(active_days):
         if previous is not None and day == previous + timedelta(days=1):
             streak += 1
         else:
             streak = 1
-
         longest_streak = max(longest_streak, streak)
         previous = day
 
     best_day = max(daily_totals, key=daily_totals.get)
     best_task = max(task_totals, key=task_totals.get)
+    average_period = total_seconds / len(records) / 60
 
-    average_session = total_minutes / total_sessions
-    average_round = total_minutes / total_rounds if total_rounds else 0
+    print("\n" + "=" * 52)
+    print("              POMO FOCUS REPORT")
+    print("=" * 52)
 
-    print("\n" + "=" * 48)
-    print("             POMO PRODUCTIVITY REPORT")
-    print("=" * 48)
+    print_window("TODAY", window_rows(today))
+    print_window("THIS WEEK", window_rows(week_start))
+    print_window("THIS MONTH", window_rows(month_start))
+    print_window("ALL-TIME PERFORMANCE", records)
 
-    print("\nTODAY")
-    print("-" * 48)
-    print(f"Focus time:          {today_minutes} minutes "
-          f"({today_minutes / 60:.2f} hours)")
-    print(f"Sessions completed:  {len(today_records)}")
-    print(f"Focus rounds:        {today_rounds}")
+    print("-" * 52)
+    print(f"Completed focus time: {format_duration(completed_seconds)} ({completed_seconds} seconds)")
+    print(f"Skipped focus time:   {format_duration(skipped_seconds)} ({skipped_seconds} seconds)")
+    print(f"Stopped focus time:   {format_duration(stopped_seconds)} ({stopped_seconds} seconds)")
+    print(f"Average per period:   {average_period:.1f} minutes")
+    print("(Skipped and stopped periods add only their focused seconds, not a round.)")
 
-    print("\nTHIS WEEK")
-    print("-" * 48)
-    print(f"Focus time:          {week_minutes} minutes "
-          f"({week_minutes / 60:.2f} hours)")
-    print(f"Sessions completed:  {len(week_records)}")
-    print(f"Focus rounds:        {week_rounds}")
-
-    print("\nTHIS MONTH")
-    print("-" * 48)
-    print(f"Focus time:          {month_minutes} minutes "
-          f"({month_minutes / 60:.2f} hours)")
-    print(f"Sessions completed:  {len(month_records)}")
-    print(f"Focus rounds:        {month_rounds}")
-
-    print("\nALL-TIME PERFORMANCE")
-    print("-" * 48)
-    print(f"Total focus time:    {total_minutes} minutes")
-    print(f"Total focus hours:   {total_minutes / 60:.2f} hours")
-    print(f"Total sessions:      {total_sessions}")
-    print(f"Completed rounds:    {total_rounds}")
-    print(f"Average session:     {average_session:.1f} minutes")
-    print(f"Average round:       {average_round:.1f} minutes")
-
-    print("\nPRODUCTIVITY RECORDS")
-    print("-" * 48)
+    print("\nFOCUS RECORDS")
+    print("-" * 52)
     print(f"Best day:            {best_day} "
-          f"({daily_totals[best_day]} minutes)")
-    print(f"Most productive task:{' '}{best_task}")
-    print(f"Task focus time:     {task_totals[best_task]} minutes")
+          f"({format_duration(daily_totals[best_day])}, {daily_totals[best_day]} seconds)")
+    print(f"Most focused task:   {best_task}")
+    print(f"Task focus time:     {format_duration(task_totals[best_task])} ({task_totals[best_task]} seconds)")
     print(f"Current streak:      {current_streak} days")
     print(f"Longest streak:      {longest_streak} days")
     print(f"Active days:         {len(active_days)}")
 
     print("\nLAST 7 DAYS")
-    print("-" * 48)
-
+    print("-" * 52)
     for offset in range(6, -1, -1):
         day = today - timedelta(days=offset)
-        minutes = daily_totals[day]
-        bar = "#" * min(minutes // 5, 30)
-        print(f"{day.strftime('%a %d')}: {minutes:4} min  {bar}")
+        seconds = daily_totals[day]
+        bar = "#" * min(seconds // 60, 30)
+        print(f"{day.strftime('%a %d')}: {seconds:4}s ({format_duration(seconds)})  {bar}")
 
     print("\nTOP TASKS")
-    print("-" * 48)
-
-    for task, minutes in sorted(
+    print("-" * 52)
+    for task, seconds in sorted(
         task_totals.items(), key=lambda item: item[1], reverse=True
     )[:5]:
-        print(f"{task[:28]:28} {minutes:5} min")
+        print(f"{task[:28]:28} {seconds:5}s ({format_duration(seconds)})")
 
-    print("\nRECENT SESSIONS")
-    print("-" * 48)
-
-    for r in sorted(records, key=lambda x: x["date"], reverse=True)[:5]:
+    print("\nRECENT FOCUS PERIODS")
+    print("-" * 52)
+    ordered = sorted(
+        records,
+        key=lambda r: (r["start"] or r["date"].isoformat(), r["end"]),
+        reverse=True,
+    )
+    for r in ordered[:8]:
+        when = r["start"][5:16].replace("T", " ") if r["start"] else r["date"].isoformat()
         print(
-            f"{r['date']} | {r['task'][:20]:20} | "
-            f"{r['rounds']} rounds | {r['minutes']} min"
+            f"{when} | {r['task'][:20]:20} | "
+            f"{r['seconds']:4}s | {r['outcome']}"
         )
 
-    print("\n" + "=" * 48)
+    print("\n" + "=" * 52)
 
 
 
@@ -498,6 +695,11 @@ def main():
 
     args = parser.parse_args(raw_argv)
 
+    try:
+        import_history_once()
+    except OSError:
+        pass
+
     if args.command == "add":
         args.task = " ".join(args.task)
         add_task(args)
@@ -514,7 +716,7 @@ def main():
 
     elif args.command == "stop":
         STATE.unlink(missing_ok=True)
-        print("Saved session discarded.")
+        print("Saved session discarded. Focus time already logged is kept.")
 
     elif args.command == "status":
         if STATE.exists():

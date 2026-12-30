@@ -1,6 +1,8 @@
 session.json
 session.tmp
 history.csv
+focus_log.csv
+.history_imported
 queue.txt
 .local/
 __pycache__/
