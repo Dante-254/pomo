@@ -83,7 +83,7 @@ install_packages() {
         echo "Running: ${root_cmd[*]} apt-get update"
         "${root_cmd[@]}" apt-get update || return 1
         echo "Running: ${root_cmd[*]} apt-get install -y ${pkgs[*]}"
-        "${root_cmd[@]}" apt-get install -y "${pkgs[*]}" || return 1
+        "${root_cmd[@]}" apt-get install -y "${pkgs[@]}" || return 1
     fi
     return 0
 }
