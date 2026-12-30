@@ -1,0 +1,7 @@
+session.json
+session.tmp
+history.csv
+queue.txt
+.local/
+__pycache__/
+*.pyc

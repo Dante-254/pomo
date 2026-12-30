@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 
 import argparse
@@ -6,7 +5,8 @@ import curses
 import csv
 import json
 import math
-import os
+import shutil
+import subprocess
 import sys
 import time
 from datetime import date, datetime, timedelta
@@ -17,27 +17,41 @@ BASE = Path.home() / ".local/state/pomo"
 STATE = BASE / "session.json"
 QUEUE = BASE / "queue.txt"
 HISTORY = BASE / "history.csv"
+SOUND = "/usr/share/sounds/freedesktop/stereo/complete.oga"
 
 BASE.mkdir(parents=True, exist_ok=True)
 
 
 def notify(title, message):
-    if os.system("command -v notify-send >/dev/null 2>&1") == 0:
-        import subprocess
-        subprocess.Popen(
-            ["notify-send", "-u", "critical", title, message],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
+    notified = False
+    notifier = shutil.which("notify-send")
+    if notifier:
+        try:
+            subprocess.Popen(
+                [notifier, "-u", "critical", title, message],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            notified = True
+        except OSError:
+            notified = False
 
-    sound = "/usr/share/sounds/freedesktop/stereo/complete.oga"
-    if os.path.isfile(sound):
-        import subprocess
-        subprocess.Popen(
-            ["paplay", sound],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
+    played = False
+    player = shutil.which("paplay")
+    if player and Path(SOUND).is_file():
+        try:
+            subprocess.Popen(
+                [player, SOUND],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+            played = True
+        except OSError:
+            played = False
+
+    if not notified or not played:
+        bell = "\a" if not played else ""
+        print(f"{bell}{title} {message}", flush=True)
 
 
 def load_queue():
@@ -438,7 +452,18 @@ def show_stats(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Pomo 2.0")
+    parser = argparse.ArgumentParser(
+        description="Pomo 2.0 - terminal Pomodoro timer",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  pomo                              ask for a task and start with defaults\n"
+            "  pomo 2                            start 2 focus rounds\n"
+            "  pomo --quick                      25 min focus / 5 min break\n"
+            "  pomo --deep                       50 min focus / 10 min break\n"
+            "  pomo start 2 --task Study --work 30 --break 5\n"
+        )
+    )
     sub = parser.add_subparsers(dest="command")
 
     add = sub.add_parser("add")
@@ -453,12 +478,25 @@ def main():
 
     start = sub.add_parser("start")
     start.add_argument("rounds", nargs="?", type=int, default=4)
-    start.add_argument("--work", type=int, default=40)
-    start.add_argument("--break", dest="short", type=int, default=10)
-    start.add_argument("--long-break", type=int, default=30)
+    start.add_argument("--work", type=int)
+    start.add_argument("--break", dest="short", type=int)
+    start.add_argument("--long-break", type=int)
     start.add_argument("--task")
+    presets = start.add_mutually_exclusive_group()
+    presets.add_argument("--quick", action="store_true",
+                         help="25 min focus and 5 min break")
+    presets.add_argument("--deep", action="store_true",
+                         help="50 min focus and 10 min break")
 
-    args = parser.parse_args()
+    raw_argv = sys.argv[1:]
+    bare = not raw_argv
+    start_options = {
+        "--quick", "--deep", "--task", "--work", "--break", "--long-break",
+    }
+    if not raw_argv or raw_argv[0].isdigit() or raw_argv[0] in start_options:
+        raw_argv = ["start"] + raw_argv
+
+    args = parser.parse_args(raw_argv)
 
     if args.command == "add":
         args.task = " ".join(args.task)
@@ -488,44 +526,64 @@ def main():
         else:
             print("No saved session.")
 
-    elif args.command in ("start", "resume"):
-        if STATE.exists() and args.command == "start":
-            print("A saved session exists. Run: pomo resume")
+    elif args.command == "resume":
+        if not STATE.exists():
+            print("No saved session to resume.")
+            return
+        data = json.loads(STATE.read_text())
+        run_session(data)
+
+    elif args.command == "start":
+        if STATE.exists():
+            print("A saved session exists. Run: pomo resume (or 'pomo stop' to discard it).")
             return
 
-        if args.command == "resume":
-            if not STATE.exists():
-                print("No saved session to resume.")
-                return
-            data = json.loads(STATE.read_text())
-
+        if args.quick:
+            default_work, default_short = 25, 5
+        elif args.deep:
+            default_work, default_short = 50, 10
         else:
-            if min(args.rounds, args.work, args.short, args.long_break) < 1:
-                parser.error("Rounds and durations must be positive.")
+            default_work, default_short = 40, 10
 
-            tasks = load_queue()
-            task = args.task or (tasks[0] if tasks else None)
+        work = args.work if args.work is not None else default_work
+        short = args.short if args.short is not None else default_short
+        long_break = args.long_break if args.long_break is not None else 30
 
-            if not task:
-                task = input("What are you working on? ").strip()
+        if min(args.rounds, work, short, long_break) < 1:
+            parser.error("Rounds and durations must be positive.")
 
-            if not task:
-                print("A task name is required.")
-                return
+        tasks = load_queue()
+        task = args.task.strip() if args.task else None
+        if not task:
+            if bare or not tasks:
+                prompt = "What are you working on? "
+                if bare and tasks:
+                    prompt = f"What are you working on? [{tasks[0]}] "
+                try:
+                    answer = input(prompt).strip()
+                except (EOFError, KeyboardInterrupt):
+                    print("\nNo task entered. Nothing started.")
+                    return
+                task = answer or (tasks[0] if bare and tasks else "")
+            else:
+                task = tasks[0]
 
-            data = {
-                "task": task,
-                "rounds": args.rounds,
-                "work": args.work,
-                "short": args.short,
-                "long": args.long_break,
-                "round": 1,
-                "completed": 0,
-                "phase": "focus",
-                "remaining": args.work * 60
-            }
-            save_state(data)
+        if not task:
+            print("A task name is required.")
+            return
 
+        data = {
+            "task": task,
+            "rounds": args.rounds,
+            "work": work,
+            "short": short,
+            "long": long_break,
+            "round": 1,
+            "completed": 0,
+            "phase": "focus",
+            "remaining": work * 60
+        }
+        save_state(data)
         run_session(data)
 
     else:

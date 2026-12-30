@@ -1,3 +1,4 @@
+# Installed by pomo install.sh
 function pomo --description 'Pomo 2.0 full-screen productivity manager'
-    python ~/.local/bin/pomo.py $argv
+    "$HOME/.local/bin/pomo" $argv
 end
